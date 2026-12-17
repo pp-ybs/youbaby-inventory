@@ -16,7 +16,7 @@
 // load goes to the network. Back/forward navigation (bfcache) also triggers
 // a reload so a deploy made while a tab was backgrounded never lingers.
 (function(){
-  var BUILD="20261102-itemcode";
+  var BUILD="20261217-supplies";
   try{
     var nav=performance.getEntriesByType&&performance.getEntriesByType("navigation");
     if(nav&&nav[0]&&nav[0].type==="back_forward"){ location.reload(); return; }
@@ -3025,7 +3025,328 @@ function NewInventory({initCat=""}){
 }
 
 // ---- sidebar ----
-const NAV=[{id:"dashboard",label:"Home",icon:I.home},{id:"catalog",label:"Catalog",icon:I.grid},{id:"showcase",label:"Website Showcase",icon:I.globe},{id:"settings",label:"Settings",icon:I.gear}];
+// ───────────────────────── Supplies (consumables tracker) ─────────────────────────
+// Materials that are bought, held at the printer/packer and used up (album boxes,
+// shopping bags …). Stock is CALCULATED, never typed in day to day:
+//   on hand = last count + purchases + adjustments − usage
+//   usage   = products sent to print (sup_output) × usage rules (sup_recipe)
+// A count is only needed once, as the starting point; after that the numbers
+// move on their own as bills and sent albums come in.
+const SUP_C={bought:"#257de0",used:"#f47230"};   // chart series: blue = bought, orange = used
+const SUP_MON=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const SUP_BTN={padding:"8px 14px",borderRadius:8,border:"1px solid var(--line2)",background:"var(--panel)",color:"var(--soft)",fontWeight:600,fontSize:12.5,whiteSpace:"nowrap"};
+const SUP_BTN_P={...SUP_BTN,border:"1px solid var(--ink)",background:"var(--ink)",color:"#fff"};
+const SUP_TH={textAlign:"left",fontSize:10.5,fontWeight:700,letterSpacing:".05em",textTransform:"uppercase",color:"var(--muted)",padding:"8px 10px",borderBottom:"1px solid var(--line2)",whiteSpace:"nowrap"};
+const SUP_TD={padding:"9px 10px",borderBottom:"1px solid var(--line)",fontSize:12.5,verticalAlign:"middle"};
+const SUP_NUM={textAlign:"right",fontVariantNumeric:"tabular-nums"};
+const SUP_PANEL={background:"var(--panel)",border:"1px solid var(--line)",borderRadius:9,padding:"16px 18px",boxShadow:"var(--shadow)",marginBottom:14};
+const supYm=d=>String(d||"").slice(0,7);
+const supPad=n=>String(n).padStart(2,"0");
+const supToday=()=>{const d=new Date();return d.getFullYear()+"-"+supPad(d.getMonth()+1)+"-"+supPad(d.getDate());};
+const supDim=ym=>{const [y,m]=ym.split("-").map(Number);return new Date(y,m,0).getDate();};
+const supYmAdd=(ym,n)=>{const [y,m]=ym.split("-").map(Number);const d=new Date(y,m-1+n,1);return d.getFullYear()+"-"+supPad(d.getMonth()+1);};
+const supYmLabel=ym=>SUP_MON[+ym.slice(5,7)-1]+" "+ym.slice(0,4);
+const supN=n=>n==null||isNaN(n)?"—":(Math.round(n*10)/10).toLocaleString("en-US");
+const supAED=n=>n==null||isNaN(n)?"—":"AED "+Math.round(n).toLocaleString("en-US");
+const supPrice=n=>n==null||isNaN(n)?"—":"AED "+(Number.isInteger(+n)?(+n).toLocaleString("en-US"):(+n).toFixed(2));
+// Share of an output's usage that falls in the window (d0, d]. Monthly totals are
+// spread evenly over the month (over the days so far, for the running month).
+function supEvPart(e,d0,d,today){
+ if(e.period!=="month") return (!d0||e.date>d0)&&e.date<=d?e.qty:0;
+ const ym=supYm(e.date), span=ym===supYm(today)?Math.max(1,+today.slice(8,10)):supDim(ym);
+ const pos=x=>{const k=supYm(x);return k<ym?0:k>ym?span:Math.min(+x.slice(8,10),span);};
+ return e.qty*Math.max(0,pos(d)-(d0?pos(d0):0))/span;
+}
+function supModel(mats,moves,outs,recs){
+ const today=supToday(), nowYm=supYm(today);
+ const recBy={}; recs.forEach(r=>{(recBy[r.product]=recBy[r.product]||[]).push(r);});
+ const by={}; mats.forEach(m=>{by[m.id]={m,buy:{},use:{},purch:[],counts:[],adjs:[],ev:[]};});
+ const years=new Set([today.slice(0,4)]);
+ moves.forEach(v=>{const b=by[v.material_id]; if(!b) return; const q=+v.qty||0;
+  if(v.kind==="purchase"){b.purch.push(v); years.add(v.date.slice(0,4)); const k=supYm(v.date), x=b.buy[k]||(b.buy[k]={qty:0,cost:0}); x.qty+=q; x.cost+=q*(+v.unit_cost||0);}
+  else if(v.kind==="count") b.counts.push(v); else b.adjs.push(v);});
+ const prod={}, unmapped={}; let firstYm=null,lastYm=null;
+ outs.forEach(o=>{const q=+o.qty||0, k=supYm(o.date); years.add(k.slice(0,4));
+  const p=prod[o.product]||(prod[o.product]={total:0,byYm:{}}); p.total+=q; p.byYm[k]=(p.byYm[k]||0)+q;
+  if(q>0){ if(!firstYm||k<firstYm) firstYm=k; if(!lastYm||k>lastYm) lastYm=k; }
+  const rs=recBy[o.product]; if(!rs){unmapped[o.product]=(unmapped[o.product]||0)+q; return;}
+  rs.forEach(r=>{const b=r.material_id&&by[r.material_id]; if(!b) return; const u=q*(+r.qty_per_unit||0); b.use[k]=(b.use[k]||0)+u; b.ev.push({date:o.date,period:o.period,qty:u});});});
+ // "Typical month" = the last 6 months that have sent-to-print data. The running month is
+ // left out, and so are months with nothing on record, so a gap in the feed is not read as "no usage".
+ const mt={}; outs.forEach(o=>{const k=supYm(o.date); mt[k]=(mt[k]||0)+(+o.qty||0);});
+ const win=Object.keys(mt).filter(k=>mt[k]>0&&k<nowYm).sort().slice(-6);
+ const list=mats.map(m=>{const b=by[m.id];
+  b.purch.sort((a,c)=>a.date<c.date?-1:a.date>c.date?1:0);
+  b.counts.sort((a,c)=>(a.date+(a.created_at||""))<(c.date+(c.created_at||""))?-1:1);
+  const costAt=d=>{let c=null; for(const p of b.purch){ if(p.unit_cost==null) continue; if(p.date<=d) c=+p.unit_cost; else { if(c==null) c=+p.unit_cost; break; } } return c;};
+  const anchorAt=d=>{let a=null; for(const c of b.counts){ if(c.date<=d) a=c; } return a;};
+  const stockAt=d=>{const a=anchorAt(d); if(!a) return null; const d0=a.date; let s=+a.qty||0;
+   b.purch.forEach(p=>{ if(p.date>d0&&p.date<=d) s+=+p.qty||0; });
+   b.adjs.forEach(p=>{ if(p.date>d0&&p.date<=d) s+=+p.qty||0; });
+   b.ev.forEach(e=>{ s-=supEvPart(e,d0,d,today); });
+   return s;};
+  const avg=win.length?win.reduce((s,k)=>s+(b.use[k]||0),0)/win.length:0;
+  const onHand=stockAt(today), anchor=anchorAt(today), lastP=b.purch[b.purch.length-1]||null, cost=costAt(today);
+  const cover=onHand!=null&&avg>0?onHand/avg:null;
+  const status=onHand==null?"nocount":onHand<=0?"out":(m.reorder_level!=null&&onHand<=+m.reorder_level)?"reorder":(cover!=null&&cover<1)?"low":"ok";
+  return {...b,costAt,stockAt,avg,onHand,anchor,lastP,cost,cover,status};});
+ return {today,nowYm,list,prod,unmapped,firstYm,lastYm,win,recBy,years:[...years].sort().reverse()};
+}
+const SUP_STATUS={ok:["In stock","#16a34a"],low:["Running low","#d97706"],reorder:["Reorder now","#dc2626"],out:["Out of stock","#dc2626"],nocount:["Needs a starting count","#6b7280"]};
+function SupChip({label,color}){return <span style={{display:"inline-flex",alignItems:"center",gap:5,fontSize:11,fontWeight:600,color,background:color+"18",borderRadius:20,padding:"3px 10px",whiteSpace:"nowrap"}}><Dot c={color} s={6}/>{label}</span>;}
+// Grouped bars on one shared axis, hover tooltip per month. Colour carries the
+// series only; all text stays in the app's ink colours.
+function SupBars({cats,series,fmt=supN,height=200}){
+ const ref=useRef(null); const [w,setW]=useState(640); const [hov,setHov]=useState(null);
+ useEffect(()=>{const el=ref.current; if(!el) return; const fit=()=>setW(el.clientWidth||640); fit();
+  if(typeof ResizeObserver==="undefined") return; const ro=new ResizeObserver(fit); ro.observe(el); return ()=>ro.disconnect();},[]);
+ const max=Math.max(0,...series.flatMap(s=>cats.map(c=>s.values[c.key]||0)));
+ const pow=Math.pow(10,Math.floor(Math.log10(max||1))); const top=max>0?([1,2,2.5,5,10].map(x=>x*pow).find(x=>x>=max)||max):1;
+ const padL=Math.max(40,12+Math.max(...[0,.5,1].map(t=>String(fmt(t*top)).length))*6.3),padB=24,padT=10,ph=height-padB-padT,pw=Math.max(120,w-padL-6),band=pw/Math.max(1,cats.length);
+ const n=series.length,gap=2,bw=Math.max(3,Math.min(24,(band*0.72-(n-1)*gap)/n)),every=Math.ceil(cats.length/Math.max(1,Math.floor(pw/46)));
+ const y=v=>padT+ph-(v/top)*ph;
+ const bar=(x,v)=>{const h=(v/top)*ph, r=Math.min(4,bw/2,h), y0=padT+ph-h; return `M${x},${padT+ph}V${y0+r}Q${x},${y0} ${x+r},${y0}H${x+bw-r}Q${x+bw},${y0} ${x+bw},${y0+r}V${padT+ph}Z`;};
+ return <div ref={ref} style={{position:"relative"}}>
+  {n>1&&<div style={{display:"flex",gap:16,marginBottom:6}}>{series.map(s=><span key={s.name} style={{display:"inline-flex",alignItems:"center",gap:6,fontSize:11.5,color:"var(--soft)",fontWeight:600}}><span style={{width:10,height:10,borderRadius:3,background:s.color}}/>{s.name}</span>)}</div>}
+  <svg width={w} height={height} role="img" aria-label={series.map(s=>s.name).join(" and ")+" by month"} style={{display:"block"}}>
+   {[0,.5,1].map(t=><g key={t}><line x1={padL} x2={padL+pw} y1={y(t*top)} y2={y(t*top)} stroke={t===0?"var(--line2)":"var(--line)"} strokeWidth="1"/>
+     <text x={padL-7} y={y(t*top)+3.5} textAnchor="end" fontSize="10.5" fill="var(--muted)">{fmt(t*top)}</text></g>)}
+   {cats.map((c,i)=>{const x0=padL+i*band+(band-(n*bw+(n-1)*gap))/2;
+    return <g key={c.key} onMouseEnter={()=>setHov(i)} onMouseLeave={()=>setHov(null)}>
+     <rect x={padL+i*band} y={padT} width={band} height={ph+padB} fill={hov===i?"rgba(20,23,30,.045)":"transparent"}/>
+     {series.map((s,j)=>{const v=s.values[c.key]||0; return v>0?<path key={j} d={bar(x0+j*(bw+gap),v)} fill={s.color}/>:null;})}
+     {i%every===0&&<text x={padL+i*band+band/2} y={height-7} textAnchor="middle" fontSize="10.5" fill="var(--muted)">{c.label}</text>}
+    </g>;})}
+  </svg>
+  {hov!=null&&cats[hov]&&<div style={{position:"absolute",top:0,left:Math.min(Math.max(0,padL+hov*band+band/2-80),Math.max(0,w-170)),width:160,pointerEvents:"none",background:"var(--ink)",color:"#fff",borderRadius:8,padding:"8px 10px",fontSize:11.5,boxShadow:"0 8px 24px rgba(20,20,30,.2)",zIndex:5}}>
+   <div style={{fontWeight:700,marginBottom:4}}>{cats[hov].full||cats[hov].label}</div>
+   {series.map(s=><div key={s.name} style={{display:"flex",alignItems:"center",gap:6,marginTop:2}}><span style={{width:8,height:8,borderRadius:2,background:s.color}}/><span style={{flex:1,opacity:.85}}>{s.name}</span><b>{fmt(s.values[cats[hov].key]||0)}</b></div>)}
+  </div>}
+ </div>;
+}
+function SupModal({title,sub,onClose,children,width=470}){
+ return <div onClick={onClose} style={{position:"fixed",inset:0,zIndex:300,background:"rgba(20,22,30,.45)",display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
+  <div onClick={e=>e.stopPropagation()} className="scroll fade modalcard" style={{width,maxWidth:"96vw",maxHeight:"92vh",background:"var(--panel)",borderRadius:12,boxShadow:"0 30px 80px rgba(20,20,30,.25)",overflow:"auto"}}>
+   <div style={{display:"flex",alignItems:"flex-start",gap:10,padding:"18px 20px 2px"}}>
+    <div style={{flex:1}}><div style={{fontSize:16,fontWeight:700}}>{title}</div>{sub&&<div style={{fontSize:12,color:"var(--muted)",marginTop:4,lineHeight:1.5}}>{sub}</div>}</div>
+    <button onClick={onClose} title="Close" style={{color:"var(--muted)",padding:4}}><Icon d={I.x} s={18}/></button></div>
+   <div style={{padding:"14px 20px 20px"}}>{children}</div>
+  </div></div>;
+}
+function SupForm({fields,init,onSubmit,submit="Save",onDelete,busy}){
+ const [f,setF]=useState(init||{}); const [err,setErr]=useState("");
+ const go=async()=>{for(const x of fields){ if(x.req&&(f[x.k]===undefined||f[x.k]===null||String(f[x.k]).trim()==="")){setErr(x.label+" is needed.");return;} } setErr(""); const e=await onSubmit(f); if(e) setErr(e);};
+ return <div>
+  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"0 12px"}}>
+   {fields.map(x=><div key={x.k} style={{gridColumn:x.half?"auto":"1 / -1",marginBottom:12}}>
+    <label>{x.label}{x.hint&&<span style={{fontWeight:500,color:"var(--muted)",marginLeft:6}}>{x.hint}</span>}</label>
+    {x.options?<select value={f[x.k]??""} onChange={e=>setF({...f,[x.k]:e.target.value})}>{!x.req&&<option value="">—</option>}{x.options.map(o=><option key={o[0]} value={o[0]}>{o[1]}</option>)}</select>
+     :x.type==="check"?<div onClick={()=>setF({...f,[x.k]:!f[x.k]})} style={{display:"flex",alignItems:"center",gap:8,cursor:"pointer",fontSize:13}}><Toggle on={!!f[x.k]} onChange={()=>{}}/>{x.text}</div>
+     :<input type={x.type||"text"} step={x.type==="number"?"any":undefined} list={x.list?("supdl-"+x.k):undefined} value={f[x.k]??""} placeholder={x.ph||""} onChange={e=>setF({...f,[x.k]:e.target.value})}/>}
+    {x.list&&<datalist id={"supdl-"+x.k}>{x.list.map(o=><option key={o} value={o}/>)}</datalist>}
+   </div>)}
+  </div>
+  {err&&<div style={{color:"var(--danger)",fontSize:12.5,fontWeight:600,marginBottom:10}}>{err}</div>}
+  <div style={{display:"flex",gap:8,alignItems:"center",marginTop:4}}>
+   {onDelete&&<button onClick={onDelete} style={{...SUP_BTN,color:"var(--danger)"}}>Delete</button>}
+   <span style={{flex:1}}/>
+   <button onClick={go} disabled={busy} style={{...SUP_BTN_P,opacity:busy?.6:1}}>{busy?"Saving…":submit}</button>
+  </div>
+ </div>;
+}
+function Supplies(){
+ const [d,setD]=useState(null); const [err,setErr]=useState(""); const [tab,setTab]=useState("overview");
+ const [dlg,setDlg]=useState(null); const [busy,setBusy]=useState(false);
+ const [year,setYear]=useState(supToday().slice(0,4)); const [matId,setMatId]=useState("");
+ const load=async()=>{ if(!sb){setErr("Supplies need the live database.");return;}
+  const [a,b,c,e]=await Promise.all([
+   sb.from("sup_material").select("*").order("sort").order("name"),
+   sbAll(()=>sb.from("sup_movement").select("*").order("date").order("id")),
+   sbAll(()=>sb.from("sup_output").select("*").order("date").order("id")),
+   sbAll(()=>sb.from("sup_recipe").select("*").order("product").order("id"))]);
+  const bad=a.error||b.error||c.error||e.error; if(bad){setErr(bad.message||"Couldn't load supplies.");return;}
+  setErr(""); setD({mats:a.data||[],moves:b.data||[],outs:c.data||[],recs:e.data||[]}); };
+ useEffect(()=>{load();},[]);
+ const M=useMemo(()=>d?supModel(d.mats.filter(m=>!m.archived),d.moves,d.outs,d.recs):null,[d]);
+ const run=async fn=>{setBusy(true); let msg=""; try{const {error}=await fn(); if(error) msg=error.message||"Couldn't save.";}catch(x){msg=String(x&&x.message||x);} setBusy(false); if(!msg){setDlg(null); await load();} return msg;};
+ if(err) return <div className="scroll" style={{flex:1,padding:"26px 30px"}}><h1 style={{fontSize:25,fontWeight:800}}>Supplies</h1><div style={{...SUP_PANEL,marginTop:16,color:"var(--danger)",fontWeight:600}}>{err} <button onClick={load} style={{...SUP_BTN,marginLeft:10}}>Try again</button></div></div>;
+ if(!M) return <div style={{flex:1,display:"flex",alignItems:"center",justifyContent:"center",color:"var(--muted)"}}>Loading supplies…</div>;
+ const {today,nowYm,list}=M; const matOpts=list.map(x=>[x.m.id,x.m.name]); const nameOf=id=>(list.find(x=>x.m.id===id)||{m:{name:"(removed)"}}).m.name;
+ const sel=list.find(x=>x.m.id===matId)||list[0]||null;
+ const months=Array.from({length:12},(_,i)=>year+"-"+supPad(i+1));
+ const cats=months.map(k=>({key:k,label:SUP_MON[+k.slice(5)-1],full:supYmLabel(k)}));
+ const spendBy=k=>list.reduce((s,x)=>s+((x.buy[k]||{}).cost||0),0);
+ const spendYear=y=>list.reduce((s,x)=>s+Object.entries(x.buy).reduce((t,[k,v])=>t+(k.slice(0,4)===y?v.cost:0),0),0);
+ const last12=Array.from({length:12},(_,i)=>supYmAdd(nowYm,-i)); const spend12=last12.reduce((s,k)=>s+spendBy(k),0);
+ const stockVal=list.reduce((s,x)=>s+(x.onHand!=null&&x.cost!=null?Math.max(0,x.onHand)*x.cost:0),0); const counted=list.filter(x=>x.onHand!=null).length;
+ const review=d.moves.filter(v=>v.needs_review); const unmapped=Object.entries(M.unmapped).sort((a,b)=>b[1]-a[1]);
+ const stale=M.lastYm&&M.lastYm<supYmAdd(nowYm,-1);
+ const winLabel=M.win.length?supYmLabel(M.win[0]).replace(/ \d+$/,"")+"–"+supYmLabel(M.win[M.win.length-1]):"";
+ // ── dialogs ──
+ const purchaseFields=[{k:"material_id",label:"Material",req:true,options:matOpts},{k:"date",label:"Date received",type:"date",req:true,half:true},{k:"bill_no",label:"Bill / invoice no.",half:true},
+  {k:"qty",label:"Quantity",type:"number",req:true,half:true},{k:"unit_cost",label:"Unit cost",hint:"AED, before VAT",type:"number",req:true,half:true},{k:"supplier",label:"Supplier",list:[...new Set(d.mats.map(m=>m.supplier).filter(Boolean))]},{k:"note",label:"Note"}];
+ const openPurchase=v=>setDlg({t:"purchase",v:v||null});
+ const savePurchase=f=>{const q=+f.qty,c=+f.unit_cost; if(!(q>0)) return "Quantity must be above zero."; if(!(c>=0)) return "Unit cost can't be negative.";
+  const row={material_id:f.material_id,kind:"purchase",date:f.date,qty:q,unit_cost:c,supplier:(f.supplier||"").trim()||null,bill_no:(f.bill_no||"").trim()||null,note:(f.note||"").trim()||null,needs_review:false};
+  return run(()=>dlg.v?sb.from("sup_movement").update(row).eq("id",dlg.v.id):sb.from("sup_movement").insert({...row,source:"manual",created_by:ME||null}));};
+ const delMove=v=>{ if(!window.confirm("Delete this entry? The stock figures will be recalculated without it.")) return; run(()=>sb.from("sup_movement").delete().eq("id",v.id)); };
+ const saveCount=f=>{const q=+f.qty; if(!(q>=0)||f.qty==="") return "Enter the number counted (0 or more)."; if(f.date>today) return "The count date can't be in the future.";
+  return run(()=>sb.from("sup_movement").insert({material_id:dlg.x.m.id,kind:"count",date:f.date,qty:q,note:(f.note||"").trim()||null,source:"manual",created_by:ME||null}));};
+ const saveAdjust=f=>{const q=+f.qty; if(!q) return "Enter a quantity (not zero)."; const signed=f.dir==="add"?Math.abs(q):-Math.abs(q);
+  return run(()=>sb.from("sup_movement").insert({material_id:dlg.x.m.id,kind:"adjust",date:f.date,qty:signed,note:(f.note||"").trim()||null,source:"manual",created_by:ME||null}));};
+ const saveMat=f=>{const row={name:(f.name||"").trim(),category:(f.category||"").trim()||"Packaging",unit:(f.unit||"").trim()||"pcs",supplier:(f.supplier||"").trim()||null,held_at:(f.held_at||"").trim()||null,reorder_level:f.reorder_level===""||f.reorder_level==null?null:+f.reorder_level,notes:(f.notes||"").trim()||null,updated_at:new Date().toISOString()};
+  return run(()=>dlg.m?sb.from("sup_material").update(row).eq("id",dlg.m.id):sb.from("sup_material").insert({...row,sort:d.mats.length+1}));};
+ const archiveMat=m=>{ if(!window.confirm("Stop tracking “"+m.name+"”? Its history is kept and it can be restored later.")) return; run(()=>sb.from("sup_material").update({archived:true}).eq("id",m.id)); };
+ const saveOutput=f=>{const q=+f.qty; if(!(q>0)) return "Quantity must be above zero."; return run(()=>sb.from("sup_output").insert({date:f.date,period:"day",product:(f.product||"").trim(),qty:q,note:(f.note||"").trim()||null,source:"manual",created_by:ME||null}));};
+ const saveRule=async(product,qtys,none)=>{const rows=none?[{product,material_id:null,qty_per_unit:1}]:Object.entries(qtys).filter(([,q])=>+q>0).map(([material_id,q])=>({product,material_id,qty_per_unit:+q}));
+  return run(async()=>{const r=await sb.from("sup_recipe").delete().eq("product",product); if(r.error||!rows.length) return r; return sb.from("sup_recipe").insert(rows);});};
+ const ruleText=p=>{const rs=M.recBy[p]; if(!rs) return null; if(rs.some(r=>!r.material_id)) return "Nothing tracked"; return rs.map(r=>supN(+r.qty_per_unit)+" × "+nameOf(r.material_id)).join(" + ");};
+ // ── pieces ──
+ const tabs=[["overview","Overview"],["analysis","Cost & usage"],["purchases","Purchases"],["sent","Sent to print"],["setup","Setup"]];
+ const note=(color,children)=><div style={{display:"flex",gap:10,alignItems:"flex-start",background:color+"12",border:"1px solid "+color+"33",borderRadius:9,padding:"11px 14px",fontSize:12.5,lineHeight:1.5,marginBottom:10}}><span style={{marginTop:5}}><Dot c={color} s={8}/></span><div style={{flex:1}}>{children}</div></div>;
+ const link=(label,fn)=><button onClick={fn} style={{color:"var(--accent)",fontWeight:600,fontSize:12.5,marginLeft:6}}>{label}</button>;
+ const yearSel=<select value={year} onChange={e=>setYear(e.target.value)} style={{width:"auto",padding:"7px 30px 7px 11px",fontSize:12.5,fontWeight:600}}>{M.years.map(y=><option key={y} value={y}>{y}</option>)}</select>;
+ const overview=()=><div>
+  <div style={{display:"flex",gap:12,flexWrap:"wrap",marginBottom:14}}>
+   <StatCard label={"Spent in "+today.slice(0,4)} value={supAED(spendYear(today.slice(0,4)))} sub={(+today.slice(0,4)-1)+": "+supAED(spendYear(String(+today.slice(0,4)-1)))+" · before VAT"}/>
+   <StatCard label="Last 12 months" value={supAED(spend12)} sub={"about "+supAED(spend12/12)+" a month"}/>
+   <StatCard label="Stock on hand" value={counted?supAED(stockVal):"—"} sub={counted?counted+" of "+list.length+" materials have a starting count":"no starting count yet"}/>
+   <StatCard label="Need attention" value={list.filter(x=>["low","reorder","out"].includes(x.status)).length} sub="low, reorder or out" color={list.some(x=>["low","reorder","out"].includes(x.status))?"#dc2626":"var(--ink)"}/>
+  </div>
+  {list.some(x=>x.onHand==null)&&note("#3e7bfa",<span><b>One starting count is needed.</b> Ask the packer how many of each material are on the shelf today and enter it once with <b>Set count</b>. From then on stock moves by itself: bills add to it, every album sent to print takes from it.</span>)}
+  {stale&&note("#d97706",<span><b>Usage has stopped updating.</b> The last orders sent to print on record are from {supYmLabel(M.lastYm)}. Anything sent since then is not taken off the stock yet.{link("See sent to print",()=>setTab("sent"))}</span>)}
+  {unmapped.length>0&&note("#d97706",<span><b>{unmapped.length} product{unmapped.length>1?"s have":" has"} no usage rule</b> ({unmapped.slice(0,3).map(u=>u[0]||"(no product)").join(", ")}{unmapped.length>3?"…":""}), so nothing is taken off stock for them.{link("Set rules",()=>setTab("setup"))}</span>)}
+  {review.length>0&&note("#7c4dff",<span><b>{review.length} purchase line{review.length>1?"s":""} to check.</b> The bill did not name the exact item, so the material was matched by price.{link("Review",()=>setTab("purchases"))}</span>)}
+  <div style={{...SUP_PANEL,padding:0,overflow:"hidden"}}><div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:760}}>
+   <thead><tr><th style={{...SUP_TH,paddingLeft:18}}>Material</th><th style={{...SUP_TH,...SUP_NUM}}>On hand</th><th style={{...SUP_TH,...SUP_NUM}}>Used / month</th><th style={{...SUP_TH,...SUP_NUM}}>Lasts</th><th style={SUP_TH}>Last purchase</th><th style={SUP_TH}>Status</th><th style={SUP_TH}></th></tr></thead>
+   <tbody>{list.map(x=>{const st=SUP_STATUS[x.status];return <tr key={x.m.id} className="trow">
+    <td style={{...SUP_TD,paddingLeft:18,minWidth:210}}><div style={{fontWeight:700,fontSize:13}}>{x.m.name}</div><div style={{fontSize:11,color:"var(--muted)",marginTop:2}}>{[x.m.held_at&&"held at "+x.m.held_at,x.m.supplier&&"from "+x.m.supplier].filter(Boolean).join(" · ")||x.m.category}</div></td>
+    <td style={{...SUP_TD,...SUP_NUM,fontWeight:700,fontSize:14}}>{x.onHand==null?<span style={{color:"var(--muted)",fontWeight:500}}>—</span>:supN(Math.round(x.onHand))}{x.anchor&&<div style={{fontSize:10.5,color:"var(--muted)",fontWeight:500}}>counted {fmtDate(x.anchor.date)}</div>}</td>
+    <td style={{...SUP_TD,...SUP_NUM}}>{x.avg>0?supN(Math.round(x.avg)):"—"}</td>
+    <td style={{...SUP_TD,...SUP_NUM}}>{x.cover==null?"—":x.cover<=0?"—":x.cover>=24?"2+ years":x.cover>=1.95?supN(Math.round(x.cover*10)/10)+" months":"about "+Math.max(1,Math.round(x.cover*4.3))+" weeks"}</td>
+    <td style={SUP_TD}>{x.lastP?<span>{supN(+x.lastP.qty)} × {supPrice(+x.lastP.unit_cost)}<div style={{fontSize:10.5,color:"var(--muted)"}}>{fmtDate(x.lastP.date)}</div></span>:"—"}</td>
+    <td style={SUP_TD}><SupChip label={st[0]} color={st[1]}/></td>
+    <td style={{...SUP_TD,whiteSpace:"nowrap",textAlign:"right",paddingRight:14}}><button onClick={()=>setDlg({t:"count",x})} style={{...SUP_BTN,padding:"6px 10px",fontSize:12}}>Set count</button> <button onClick={()=>setDlg({t:"ledger",id:x.m.id})} style={{...SUP_BTN,padding:"6px 10px",fontSize:12}}>History</button></td>
+   </tr>;})}
+   {!list.length&&<tr><td colSpan={7} style={{...SUP_TD,textAlign:"center",color:"var(--muted)",padding:"30px 10px"}}>No materials yet. Add the first one under Setup.</td></tr>}</tbody></table></div></div>
+  {winLabel&&<div style={{fontSize:11.5,color:"var(--muted)",marginTop:-4}}>“Used / month” is the average of the last {M.win.length} months with sent-to-print data ({winLabel}). “Lasts” is the stock on hand divided by that.</div>}
+ </div>;
+ const analysis=()=>{ if(!sel) return <div style={SUP_PANEL}>Add a material first.</div>;
+  const rows=months.map(k=>{const b=sel.buy[k]||{qty:0,cost:0},u=sel.use[k]||0,end=k+"-"+supPad(supDim(k)),c=sel.costAt(end);return {k,b,u,uv:c!=null?u*c:null,close:k<=nowYm?sel.stockAt(k===nowYm?today:end):null};});
+  const tot=rows.reduce((t,r)=>({bq:t.bq+r.b.qty,bc:t.bc+r.b.cost,u:t.u+r.u,uv:t.uv+(r.uv||0)}),{bq:0,bc:0,u:0,uv:0});
+  const yrs=[...M.years].reverse();
+  return <div>
+   <div className="filterbar" style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",marginBottom:12}}>{yearSel}
+    <select value={sel.m.id} onChange={e=>setMatId(e.target.value)} style={{width:"auto",maxWidth:320,padding:"7px 30px 7px 11px",fontSize:12.5,fontWeight:600}}>{matOpts.map(o=><option key={o[0]} value={o[0]}>{o[1]}</option>)}</select></div>
+   <div style={SUP_PANEL}><div style={{fontSize:13.5,fontWeight:700}}>Spend on all supplies, {year}</div><div style={{fontSize:11.5,color:"var(--muted)",margin:"2px 0 10px"}}>{supAED(spendYear(year))} in the year, before VAT, by the month the bill is dated</div>
+    <SupBars cats={cats} series={[{name:"Spend",color:SUP_C.bought,values:Object.fromEntries(months.map(k=>[k,spendBy(k)]))}]} fmt={supAED}/></div>
+   <div style={SUP_PANEL}><div style={{fontSize:13.5,fontWeight:700}}>{sel.m.name}: bought and used, {year}</div><div style={{fontSize:11.5,color:"var(--muted)",margin:"2px 0 10px"}}>{supN(tot.bq)} bought · {supN(Math.round(tot.u))} used · {supAED(tot.bc)} spent</div>
+    <SupBars cats={cats} series={[{name:"Bought",color:SUP_C.bought,values:Object.fromEntries(rows.map(r=>[r.k,r.b.qty]))},{name:"Used",color:SUP_C.used,values:Object.fromEntries(rows.map(r=>[r.k,r.u]))}]}/>
+    <div style={{overflowX:"auto",marginTop:14}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:620}}>
+     <thead><tr><th style={SUP_TH}>Month</th><th style={{...SUP_TH,...SUP_NUM}}>Bought</th><th style={{...SUP_TH,...SUP_NUM}}>Spent</th><th style={{...SUP_TH,...SUP_NUM}}>Used</th><th style={{...SUP_TH,...SUP_NUM}}>Cost of what was used</th><th style={{...SUP_TH,...SUP_NUM}}>Stock at month end</th></tr></thead>
+     <tbody>{rows.map(r=><tr key={r.k} className="trow" style={{color:r.k>nowYm?"var(--muted)":"inherit"}}><td style={SUP_TD}>{supYmLabel(r.k)}</td><td style={{...SUP_TD,...SUP_NUM}}>{r.b.qty?supN(r.b.qty):"—"}</td><td style={{...SUP_TD,...SUP_NUM}}>{r.b.cost?supAED(r.b.cost):"—"}</td><td style={{...SUP_TD,...SUP_NUM}}>{r.u?supN(Math.round(r.u)):"—"}</td><td style={{...SUP_TD,...SUP_NUM}}>{r.u&&r.uv!=null?supAED(r.uv):"—"}</td><td style={{...SUP_TD,...SUP_NUM}}>{r.close==null?"—":supN(Math.round(r.close))}</td></tr>)}
+      <tr><td style={{...SUP_TD,fontWeight:700,borderBottom:"none"}}>{year} total</td><td style={{...SUP_TD,...SUP_NUM,fontWeight:700,borderBottom:"none"}}>{supN(tot.bq)}</td><td style={{...SUP_TD,...SUP_NUM,fontWeight:700,borderBottom:"none"}}>{supAED(tot.bc)}</td><td style={{...SUP_TD,...SUP_NUM,fontWeight:700,borderBottom:"none"}}>{supN(Math.round(tot.u))}</td><td style={{...SUP_TD,...SUP_NUM,fontWeight:700,borderBottom:"none"}}>{supAED(tot.uv)}</td><td style={{...SUP_TD,borderBottom:"none"}}></td></tr></tbody></table></div>
+    <div style={{fontSize:11.5,color:"var(--muted)",marginTop:8}}>Used = orders sent to print × the usage rules. Its cost uses the latest purchase price at the time. Month-end stock shows from the first count onwards.</div></div>
+   <div style={SUP_PANEL}><div style={{fontSize:13.5,fontWeight:700,marginBottom:10}}>Year by year</div>
+    <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:560}}>
+     <thead><tr><th style={SUP_TH}>Material</th>{yrs.map(y=><th key={y} style={{...SUP_TH,...SUP_NUM}}>{y}</th>)}</tr></thead>
+     <tbody>{list.map(x=>{const yb=y=>Object.entries(x.buy).reduce((t,[k,v])=>k.slice(0,4)===y?{q:t.q+v.qty,c:t.c+v.cost}:t,{q:0,c:0}), yu=y=>Object.entries(x.use).reduce((t,[k,v])=>k.slice(0,4)===y?t+v:t,0);
+      return <tr key={x.m.id} className="trow"><td style={{...SUP_TD,fontWeight:600}}>{x.m.name}</td>{yrs.map(y=>{const b=yb(y),u=yu(y);return <td key={y} style={{...SUP_TD,...SUP_NUM}}>{b.q||u?<span>{supAED(b.c)}<div style={{fontSize:10.5,color:"var(--muted)"}}>{supN(b.q)} bought{u?" · "+supN(Math.round(u))+" used":""}</div></span>:"—"}</td>;})}</tr>;})}
+      <tr><td style={{...SUP_TD,fontWeight:700,borderBottom:"none"}}>All supplies</td>{yrs.map(y=><td key={y} style={{...SUP_TD,...SUP_NUM,fontWeight:700,borderBottom:"none"}}>{supAED(spendYear(y))}</td>)}</tr></tbody></table></div>
+    {M.firstYm&&<div style={{fontSize:11.5,color:"var(--muted)",marginTop:8}}>Usage is on record from {supYmLabel(M.firstYm)}; earlier years show purchases only.</div>}</div>
+  </div>; };
+ const purchases=()=>{const rows=d.moves.filter(v=>v.kind==="purchase"&&v.date.slice(0,4)===year&&(!matId||v.material_id===matId)).sort((a,b)=>a.date<b.date?1:a.date>b.date?-1:String(a.bill_no).localeCompare(String(b.bill_no)));
+  const tot=rows.reduce((s,v)=>s+(+v.qty)*(+v.unit_cost||0),0);
+  return <div>
+   <div className="filterbar" style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",marginBottom:12}}>{yearSel}
+    <select value={matId} onChange={e=>setMatId(e.target.value)} style={{width:"auto",maxWidth:320,padding:"7px 30px 7px 11px",fontSize:12.5,fontWeight:600}}><option value="">All materials</option>{matOpts.map(o=><option key={o[0]} value={o[0]}>{o[1]}</option>)}</select>
+    <span style={{flex:1}}/><button onClick={()=>openPurchase(null)} style={SUP_BTN_P}>+ Add purchase</button></div>
+   <div style={{...SUP_PANEL,padding:0,overflow:"hidden"}}><div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:720}}>
+    <thead><tr><th style={{...SUP_TH,paddingLeft:18}}>Date</th><th style={SUP_TH}>Bill</th><th style={SUP_TH}>Material</th><th style={{...SUP_TH,...SUP_NUM}}>Qty</th><th style={{...SUP_TH,...SUP_NUM}}>Unit cost</th><th style={{...SUP_TH,...SUP_NUM}}>Total</th><th style={SUP_TH}>From</th></tr></thead>
+    <tbody>{rows.map(v=><tr key={v.id} className="trow" onClick={()=>openPurchase(v)} style={{cursor:"pointer"}}>
+     <td style={{...SUP_TD,paddingLeft:18,whiteSpace:"nowrap"}}>{fmtDate(v.date)}</td><td style={SUP_TD}>{v.bill_no||"—"}</td>
+     <td style={SUP_TD}><span style={{fontWeight:600}}>{nameOf(v.material_id)}</span>{v.needs_review&&<span style={{marginLeft:8}}><SupChip label="Check" color="#7c4dff"/></span>}{v.note&&<div style={{fontSize:11,color:"var(--muted)",marginTop:2}}>{v.note}</div>}</td>
+     <td style={{...SUP_TD,...SUP_NUM}}>{supN(+v.qty)}</td><td style={{...SUP_TD,...SUP_NUM}}>{v.unit_cost!=null?(+v.unit_cost).toFixed(2):"—"}</td><td style={{...SUP_TD,...SUP_NUM,fontWeight:600}}>{supAED((+v.qty)*(+v.unit_cost||0))}</td>
+     <td style={SUP_TD}>{v.source==="zoho"?"Zoho Books":"Entered here"}</td></tr>)}
+     {!rows.length&&<tr><td colSpan={7} style={{...SUP_TD,textAlign:"center",color:"var(--muted)",padding:"30px 10px"}}>No purchases in {year}.</td></tr>}
+     {rows.length>0&&<tr><td colSpan={5} style={{...SUP_TD,paddingLeft:18,fontWeight:700,borderBottom:"none"}}>{rows.length} line{rows.length>1?"s":""} in {year}</td><td style={{...SUP_TD,...SUP_NUM,fontWeight:700,borderBottom:"none"}}>{supAED(tot)}</td><td style={{...SUP_TD,borderBottom:"none"}}></td></tr>}</tbody></table></div></div>
+   <div style={{fontSize:11.5,color:"var(--muted)",marginTop:-4}}>Amounts are before VAT. Lines marked Zoho Books were read from the supplier's bills there.</div>
+  </div>; };
+ const sent=()=>{const prods=Object.entries(M.prod).map(([p,v])=>({p,v,y:months.reduce((s,k)=>s+(v.byYm[k]||0),0)})).filter(x=>x.y>0).sort((a,b)=>b.y-a.y);
+  const colTot=k=>prods.reduce((s,x)=>s+(x.v.byYm[k]||0),0);
+  return <div>
+   <div className="filterbar" style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",marginBottom:12}}>{yearSel}<span style={{fontSize:12,color:"var(--muted)"}}>{M.lastYm?"On record up to "+supYmLabel(M.lastYm):"Nothing on record yet"}</span>
+    <span style={{flex:1}}/><button onClick={()=>setDlg({t:"output"})} style={SUP_BTN_P}>+ Log sent items</button></div>
+   {stale&&note("#d97706",<span><b>Nothing on record after {supYmLabel(M.lastYm)}.</b> Until newer orders are added here, stock is not reduced for them. Use <b>Log sent items</b> to add a month's totals by hand.</span>)}
+   <div style={{...SUP_PANEL,padding:0,overflow:"hidden"}}><div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:900}}>
+    <thead><tr><th style={{...SUP_TH,paddingLeft:18}}>Product sent to print</th>{months.map(k=><th key={k} style={{...SUP_TH,...SUP_NUM,padding:"8px 6px"}}>{SUP_MON[+k.slice(5)-1]}</th>)}<th style={{...SUP_TH,...SUP_NUM}}>{year}</th><th style={SUP_TH}>Uses</th></tr></thead>
+    <tbody>{prods.map(x=>{const rt=ruleText(x.p);return <tr key={x.p} className="trow"><td style={{...SUP_TD,paddingLeft:18,fontWeight:600,maxWidth:260}}>{x.p||"(no product)"}</td>
+      {months.map(k=><td key={k} style={{...SUP_TD,...SUP_NUM,padding:"9px 6px",color:x.v.byYm[k]?"inherit":"var(--muted)"}}>{x.v.byYm[k]?supN(x.v.byYm[k]):"·"}</td>)}
+      <td style={{...SUP_TD,...SUP_NUM,fontWeight:700}}>{supN(x.y)}</td>
+      <td style={{...SUP_TD,fontSize:11.5,color:rt?"var(--soft)":"#d97706",cursor:"pointer",minWidth:150}} onClick={()=>setDlg({t:"rule",p:x.p})}>{rt||"No rule yet"}</td></tr>;})}
+     {!prods.length&&<tr><td colSpan={15} style={{...SUP_TD,textAlign:"center",color:"var(--muted)",padding:"30px 10px"}}>Nothing sent to print on record in {year}.</td></tr>}
+     {prods.length>0&&<tr><td style={{...SUP_TD,paddingLeft:18,fontWeight:700,borderBottom:"none"}}>All products</td>{months.map(k=><td key={k} style={{...SUP_TD,...SUP_NUM,padding:"9px 6px",fontWeight:700,borderBottom:"none"}}>{colTot(k)?supN(colTot(k)):"·"}</td>)}<td style={{...SUP_TD,...SUP_NUM,fontWeight:700,borderBottom:"none"}}>{supN(prods.reduce((s,x)=>s+x.y,0))}</td><td style={{...SUP_TD,borderBottom:"none"}}></td></tr>}</tbody></table></div></div>
+   <div style={{fontSize:11.5,color:"var(--muted)",marginTop:-4}}>Counted from the “Sent to printing” date on the monday Printing Production board, one per order line. The “Uses” column is what each one takes off stock; click it to change.</div>
+  </div>; };
+ const setup=()=>{const prods=Object.entries(M.prod).sort((a,b)=>b[1].total-a[1].total); const arch=d.mats.filter(m=>m.archived);
+  return <div>
+   <div style={SUP_PANEL}><div style={{display:"flex",alignItems:"center",marginBottom:10}}><div style={{fontSize:13.5,fontWeight:700,flex:1}}>Materials</div><button onClick={()=>setDlg({t:"mat",m:null})} style={SUP_BTN_P}>+ Add material</button></div>
+    {list.map(x=><div key={x.m.id} className="listrow" style={{display:"flex",alignItems:"center",gap:10,padding:"9px 8px",borderTop:"1px solid var(--line)"}}>
+     <div style={{flex:1,minWidth:0}}><div style={{fontWeight:600,fontSize:13}}>{x.m.name}</div><div style={{fontSize:11,color:"var(--muted)",marginTop:2}}>{[x.m.category,x.m.supplier&&"from "+x.m.supplier,x.m.held_at&&"held at "+x.m.held_at,x.m.reorder_level!=null&&"reorder at "+supN(+x.m.reorder_level)].filter(Boolean).join(" · ")}</div></div>
+     <button onClick={()=>setDlg({t:"mat",m:x.m})} style={{...SUP_BTN,padding:"6px 10px",fontSize:12}}>Edit</button></div>)}
+    {arch.length>0&&<div style={{fontSize:11.5,color:"var(--muted)",marginTop:10}}>No longer tracked: {arch.map((m,i)=><span key={m.id}>{i?", ":""}{m.name} <button onClick={()=>run(()=>sb.from("sup_material").update({archived:false}).eq("id",m.id))} style={{color:"var(--accent)",fontWeight:600,fontSize:11.5}}>restore</button></span>)}</div>}</div>
+   <div style={SUP_PANEL}><div style={{fontSize:13.5,fontWeight:700}}>Usage rules</div><div style={{fontSize:11.5,color:"var(--muted)",margin:"3px 0 10px",lineHeight:1.5}}>What one order of each product takes off stock. This is the link between albums sent to print and the boxes and bags used, so stock never has to be counted by hand.</div>
+    <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:520}}>
+     <thead><tr><th style={SUP_TH}>Product</th><th style={{...SUP_TH,...SUP_NUM}}>Sent, all time</th><th style={SUP_TH}>Each one uses</th><th style={SUP_TH}></th></tr></thead>
+     <tbody>{prods.map(([p,v])=>{const rt=ruleText(p);return <tr key={p} className="trow"><td style={{...SUP_TD,fontWeight:600}}>{p||"(no product)"}</td><td style={{...SUP_TD,...SUP_NUM}}>{supN(v.total)}</td><td style={{...SUP_TD,color:rt?"inherit":"#d97706",fontWeight:rt?400:600}}>{rt||"No rule yet"}</td><td style={{...SUP_TD,textAlign:"right"}}><button onClick={()=>setDlg({t:"rule",p})} style={{...SUP_BTN,padding:"6px 10px",fontSize:12}}>{rt?"Change":"Set rule"}</button></td></tr>;})}
+      {!prods.length&&<tr><td colSpan={4} style={{...SUP_TD,textAlign:"center",color:"var(--muted)",padding:"24px 10px"}}>Rules appear here once something has been sent to print.</td></tr>}</tbody></table></div></div>
+  </div>; };
+ const ledger=()=>{const x=list.find(l=>l.m.id===dlg.id); if(!x) return null;
+  const rows=d.moves.filter(v=>v.material_id===x.m.id).sort((a,b)=>a.date<b.date?1:a.date>b.date?-1:0).slice(0,60);
+  const lbl={purchase:["Bought","#257de0"],count:["Counted","#16a34a"],adjust:["Adjusted","#7c4dff"]};
+  return <SupModal title={x.m.name} sub={x.onHand==null?"No starting count yet, so stock on hand can't be worked out.":"On hand now: "+supN(Math.round(x.onHand))+" · counted "+supN(+x.anchor.qty)+" on "+fmtDate(x.anchor.date)+", then bills added and sent orders taken off."} onClose={()=>setDlg(null)} width={560}>
+   <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:12}}><button onClick={()=>setDlg({t:"count",x})} style={SUP_BTN_P}>Set count</button><button onClick={()=>setDlg({t:"purchase",v:null,mid:x.m.id})} style={SUP_BTN}>+ Purchase</button><button onClick={()=>setDlg({t:"adjust",x})} style={SUP_BTN}>Adjust</button></div>
+   {rows.map(v=><div key={v.id} style={{display:"flex",alignItems:"center",gap:10,padding:"8px 0",borderTop:"1px solid var(--line)"}}>
+    <SupChip label={lbl[v.kind][0]} color={lbl[v.kind][1]}/>
+    <div style={{flex:1,minWidth:0,fontSize:12.5}}>{fmtDate(v.date)}{v.bill_no?" · bill "+v.bill_no:""}{v.note&&<div style={{fontSize:11,color:"var(--muted)"}}>{v.note}</div>}</div>
+    <div style={{...SUP_NUM,fontWeight:700,fontSize:13}}>{v.kind==="count"?"= "+supN(+v.qty):(+v.qty>0?"+":"")+supN(+v.qty)}</div>
+    {v.kind!=="purchase"&&<button onClick={()=>delMove(v)} title="Delete" style={{color:"var(--muted)",padding:3}}><Icon d={I.trash} s={14}/></button>}</div>)}
+   {!rows.length&&<div style={{fontSize:12.5,color:"var(--muted)"}}>Nothing recorded yet.</div>}
+  </SupModal>; };
+ return <div className="scroll fade" style={{flex:1,padding:"26px 30px",overflow:"auto"}}>
+  <h1 style={{fontSize:25,fontWeight:800,letterSpacing:"-.02em"}}>Supplies</h1>
+  <p style={{color:"var(--muted)",fontSize:13,marginTop:2,marginBottom:14}}>Boxes, bags and other materials: what was bought, what the sent orders used, and what should be left.</p>
+  <div className="hscroll" style={{display:"flex",gap:6,marginBottom:16,borderBottom:"1px solid var(--line2)"}}>{tabs.map(([id,l])=><button key={id} onClick={()=>setTab(id)} style={{padding:"9px 14px",fontSize:13,fontWeight:tab===id?700:500,color:tab===id?"var(--ink)":"var(--muted)",borderBottom:"2px solid "+(tab===id?"var(--ink)":"transparent"),marginBottom:-1,whiteSpace:"nowrap"}}>{l}</button>)}</div>
+  {tab==="overview"&&overview()}{tab==="analysis"&&analysis()}{tab==="purchases"&&purchases()}{tab==="sent"&&sent()}{tab==="setup"&&setup()}
+  {dlg&&dlg.t==="ledger"&&ledger()}
+  {dlg&&dlg.t==="purchase"&&<SupModal title={dlg.v?"Purchase line":"Add a purchase"} sub={dlg.v&&dlg.v.needs_review?"The bill did not name the exact item. Check the material is right, then save to clear the flag.":"Record what arrived and what it cost. It is added to the stock from that date."} onClose={()=>setDlg(null)}>
+   <SupForm fields={purchaseFields} busy={busy} init={dlg.v?{material_id:dlg.v.material_id,date:dlg.v.date,bill_no:dlg.v.bill_no||"",qty:dlg.v.qty,unit_cost:dlg.v.unit_cost??"",supplier:dlg.v.supplier||"",note:dlg.v.note||""}:{material_id:dlg.mid||matId||(list[0]&&list[0].m.id)||"",date:today,supplier:(list.find(x=>x.m.id===(dlg.mid||matId))||list[0]||{m:{}}).m.supplier||""}} onSubmit={savePurchase} submit={dlg.v&&dlg.v.needs_review?"Looks right, save":"Save"} onDelete={dlg.v?()=>delMove(dlg.v):null}/></SupModal>}
+  {dlg&&dlg.t==="count"&&<SupModal title={"Count: "+dlg.x.m.name} sub="Enter how many are physically there on that day. The calculation restarts from this number, so it is only needed once, or to correct a drift." onClose={()=>setDlg(null)}>
+   <SupForm busy={busy} fields={[{k:"qty",label:"Counted",hint:dlg.x.m.unit,type:"number",req:true,half:true},{k:"date",label:"On",type:"date",req:true,half:true},{k:"note",label:"Note",ph:"e.g. counted at the packer"}]} init={{date:today}} onSubmit={saveCount} submit="Save count"/></SupModal>}
+  {dlg&&dlg.t==="adjust"&&<SupModal title={"Adjust: "+dlg.x.m.name} sub="For anything that is not a purchase or a packed order: damaged, given as samples, returned to the supplier." onClose={()=>setDlg(null)}>
+   <SupForm busy={busy} fields={[{k:"dir",label:"Change",req:true,half:true,options:[["remove","Take off stock"],["add","Add to stock"]]},{k:"qty",label:"Quantity",type:"number",req:true,half:true},{k:"date",label:"Date",type:"date",req:true},{k:"note",label:"Reason",req:true,ph:"e.g. 6 boxes damaged in delivery"}]} init={{dir:"remove",date:today}} onSubmit={saveAdjust}/></SupModal>}
+  {dlg&&dlg.t==="mat"&&<SupModal title={dlg.m?"Edit material":"Add a material"} onClose={()=>setDlg(null)}>
+   <SupForm busy={busy} fields={[{k:"name",label:"Name",req:true,ph:"e.g. Album box 21×21"},{k:"category",label:"Category",half:true,list:[...new Set(d.mats.map(m=>m.category).filter(Boolean))]},{k:"unit",label:"Unit",half:true,ph:"pcs"},{k:"supplier",label:"Supplier",half:true,list:[...new Set(d.mats.map(m=>m.supplier).filter(Boolean))]},{k:"held_at",label:"Held at",half:true,list:[...new Set(d.mats.map(m=>m.held_at).filter(Boolean))]},{k:"reorder_level",label:"Reorder when stock falls to",type:"number",hint:"optional"},{k:"notes",label:"Notes"}]}
+    init={dlg.m?{name:dlg.m.name,category:dlg.m.category||"",unit:dlg.m.unit||"",supplier:dlg.m.supplier||"",held_at:dlg.m.held_at||"",reorder_level:dlg.m.reorder_level??"",notes:dlg.m.notes||""}:{category:"Packaging",unit:"pcs"}} onSubmit={saveMat} onDelete={dlg.m?()=>archiveMat(dlg.m):null}/></SupModal>}
+  {dlg&&dlg.t==="output"&&<SupModal title="Log sent items" sub="Add orders sent to print that are not on record yet. For a whole month, enter the month's total with any date in that month." onClose={()=>setDlg(null)}>
+   <SupForm busy={busy} fields={[{k:"product",label:"Product",req:true,list:Object.keys(M.prod).filter(Boolean)},{k:"qty",label:"How many",type:"number",req:true,half:true},{k:"date",label:"Date sent",type:"date",req:true,half:true},{k:"note",label:"Note"}]} init={{date:today,qty:1}} onSubmit={saveOutput}/></SupModal>}
+  {dlg&&dlg.t==="rule"&&<SupRule product={dlg.p} mats={list.map(x=>x.m)} rows={M.recBy[dlg.p]||[]} busy={busy} onSave={saveRule} onClose={()=>setDlg(null)}/>}
+ </div>;
+}
+function SupRule({product,mats,rows,busy,onSave,onClose}){
+ const [q,setQ]=useState(()=>Object.fromEntries(rows.filter(r=>r.material_id).map(r=>[r.material_id,String(+r.qty_per_unit)])));
+ const [none,setNone]=useState(rows.some(r=>!r.material_id)); const [err,setErr]=useState("");
+ const go=async()=>{const e=await onSave(product,q,none); if(e) setErr(e);};
+ return <SupModal title={"Usage rule: "+(product||"(no product)")} sub="How many of each material one of these orders uses. Leave a box empty if it is not used." onClose={onClose}>
+  <div onClick={()=>setNone(!none)} style={{display:"flex",alignItems:"center",gap:9,cursor:"pointer",fontSize:13,marginBottom:12}}><Toggle on={none} onChange={()=>{}}/>Uses nothing we track</div>
+  {!none&&mats.map(m=><div key={m.id} style={{display:"flex",alignItems:"center",gap:10,padding:"7px 0",borderTop:"1px solid var(--line)"}}>
+   <div style={{flex:1,fontSize:13,fontWeight:600}}>{m.name}</div>
+   <input type="number" min="0" step="any" value={q[m.id]??""} placeholder="0" onChange={e=>setQ({...q,[m.id]:e.target.value})} style={{width:84,textAlign:"right"}}/></div>)}
+  {err&&<div style={{color:"var(--danger)",fontSize:12.5,fontWeight:600,marginTop:10}}>{err}</div>}
+  <div style={{display:"flex",marginTop:14}}><span style={{flex:1}}/><button onClick={go} disabled={busy} style={{...SUP_BTN_P,opacity:busy?.6:1}}>{busy?"Saving…":"Save rule"}</button></div>
+ </SupModal>;
+}
+const NAV=[{id:"dashboard",label:"Home",icon:I.home},{id:"catalog",label:"Catalog",icon:I.grid},{id:"supplies",label:"Supplies",icon:I.box},{id:"showcase",label:"Website Showcase",icon:I.globe},{id:"settings",label:"Settings",icon:I.gear}];
 const SOON=[];
 function Sidebar({view,setView,themes,setBr,source,signOut,email,dohaCount,setInvLoc,locCounts={}}){
  return <aside className="app-side" style={{width:236,background:"var(--side-bg)",borderRight:"1px solid var(--side-line)",display:"flex",flexDirection:"column",flexShrink:0,height:"100vh"}}>
@@ -3376,6 +3697,7 @@ function App(){
      {view==="dashboard"&&<InvDashboard rows={invRows} go={openCat} onOpen={r=>setSel(allThemes.find(t=>t.id===r.id)||{id:r.id,__inv:true,_row:r})}/>}
      {view==="catalog"&&<NewInventory initCat={catInit}/>}
      {view==="showcase"&&<Showcase themes={allThemes} onOpen={setSel} onItemsChanged={loadInv}/>}
+     {view==="supplies"&&<Supplies/>}
      {view==="categories"&&<Categories themes={allThemes} go={openCat}/>}
      {view==="settings"&&<Settings key={taxV} onSaved={()=>setTaxV(v=>v+1)} notify={notify} rows={invRows} email={session&&session.user&&session.user.email} signOut={signOut} onNav={navTo}/>}
    </main>

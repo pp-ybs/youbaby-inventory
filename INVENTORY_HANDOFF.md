@@ -71,3 +71,16 @@ The environment now has **`SUPABASE_SERVICE_KEY`** (env var) and network allows 
 
 ## Publish flow
 Edit `index.html` on `claude/busy-knuth-lawXM` → commit → push → merge to `main` → push `main` (GitHub Pages rebuilds in ~1–5 min; tell owner to hard-refresh / use `?fresh=N`).
+
+## Supplies (consumables tracker) — added Dec 2026
+- App: **Supplies** in the sidebar (`Supplies` component in `index.html`, helpers prefixed `sup`/`Sup`). Tabs: Overview · Cost & usage · Purchases · Sent to print · Setup.
+- Tables (`supabase/migrations/20261217_supply_tracker.sql`, RLS authenticated only):
+  - `sup_material` — what is tracked (boxes, bags …), supplier, where it is held, reorder level.
+  - `sup_movement` — ledger: `purchase` (qty, unit cost before VAT, bill no.), `count` (physical count, re-bases the calculation), `adjust` (signed correction).
+  - `sup_output` — what was sent to print. `period='month'` rows are monthly totals dated the 1st (`source='monday'`, upsert key `source_ref`); `period='day'` rows are entered in the app.
+  - `sup_recipe` — usage rules: one unit of a product uses `qty_per_unit` of a material (`material_id` null = uses nothing tracked).
+- Stock is calculated, never stored: last count + purchases + adjustments − (sent to print × usage rules). Monthly totals are spread evenly over the month when a count falls inside it.
+- Data loading is done from a Claude session with the Zoho Books, monday and Supabase connectors (no API keys in the app):
+  - Purchases: Zoho `list_bills` filtered by `item_id` + `vendor_id` returns `item_quantity` / `item_price` per bill for that item. Insert as `sup_movement` with `source='zoho'`, `source_ref='zoho:<bill_id>:<item_id>'` (unique, so re-runs don't duplicate).
+  - Sent to print: monday board insights grouped by the Product column, filtered by the "Sent to printing" date for each month; upsert into `sup_output` with `source_ref='monday:<board>:<yyyy-mm>:<product>'`.
+- Business data (prices, quantities) lives only in the database. Do not commit it to this repo (it is public).
