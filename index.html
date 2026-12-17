@@ -16,7 +16,7 @@
 // load goes to the network. Back/forward navigation (bfcache) also triggers
 // a reload so a deploy made while a tab was backgrounded never lingers.
 (function(){
-  var BUILD="20261217-supplies";
+  var BUILD="20261217-supplies-invoice";
   try{
     var nav=performance.getEntriesByType&&performance.getEntriesByType("navigation");
     if(nav&&nav[0]&&nav[0].type==="back_forward"){ location.reload(); return; }
@@ -3158,6 +3158,7 @@ function Supplies(){
  const [d,setD]=useState(null); const [err,setErr]=useState(""); const [tab,setTab]=useState("overview");
  const [dlg,setDlg]=useState(null); const [busy,setBusy]=useState(false);
  const [year,setYear]=useState(supToday().slice(0,4)); const [matId,setMatId]=useState("");
+ const fileRef=useRef(null); const [reading,setReading]=useState("");
  const load=async()=>{ if(!sb){setErr("Supplies need the live database.");return;}
   const [a,b,c,e]=await Promise.all([
    sb.from("sup_material").select("*").order("sort").order("name"),
@@ -3198,6 +3199,24 @@ function Supplies(){
   return run(()=>dlg.m?sb.from("sup_material").update(row).eq("id",dlg.m.id):sb.from("sup_material").insert({...row,sort:d.mats.length+1}));};
  const archiveMat=m=>{ if(!window.confirm("Stop tracking “"+m.name+"”? Its history is kept and it can be restored later.")) return; run(()=>sb.from("sup_material").update({archived:true}).eq("id",m.id)); };
  const saveOutput=f=>{const q=+f.qty; if(!(q>0)) return "Quantity must be above zero."; return run(()=>sb.from("sup_output").insert({date:f.date,period:"day",product:(f.product||"").trim(),qty:q,note:(f.note||"").trim()||null,source:"manual",created_by:ME||null}));};
+ const readInvoice=async file=>{ if(!file) return; setReading("Reading "+file.name+"…");
+  try{ const body=await supReadFile(file);
+   body.materials=list.map(x=>({id:x.m.id,name:x.m.name,last_price:x.lastP?+x.lastP.unit_cost:null}));
+   const {data,error}=await sb.functions.invoke("read-invoice",{body});
+   if(error) throw new Error(error.message||"The invoice reader didn't answer.");
+   if(!data||!data.ok) throw new Error(data&&data.reason==="no_api_key"?"Invoice reading isn't switched on yet: the AI key is missing in Supabase.":(data&&data.message)||"Couldn't read this invoice.");
+   setReading(""); setDlg({t:"invoice",inv:data.invoice,file:file.name});
+  }catch(x){ setReading(""); window.alert(String(x&&x.message||x)); }
+  if(fileRef.current) fileRef.current.value=""; };
+ const saveInvoice=(h,lines,fileName)=>run(async()=>{
+  const sup=(h.supplier||"").trim()||null, held=(list[0]&&list[0].m.held_at)||null; const ids={};
+  for(const [i,r] of lines.entries()){ if(r.pick!=="new") continue;
+   const {data,error}=await sb.from("sup_material").insert({name:(r.description||"New material").trim().slice(0,120),category:"Packaging",unit:"pcs",supplier:sup,held_at:held,sort:d.mats.length+1+i}).select("id").single();
+   if(error) return {error}; ids[i]=data.id; }
+  const key=(sup||"supplier").toLowerCase().replace(/\s+/g,"-")+":"+((h.bill_no||"").trim()||h.date);
+  const rows=lines.map((r,i)=>({material_id:r.pick==="new"?ids[i]:r.pick,kind:"purchase",date:h.date,qty:+r.qty,unit_cost:+r.price,supplier:sup,bill_no:(h.bill_no||"").trim()||null,
+   source:"invoice",source_ref:"invoice:"+key+":"+i+":"+Date.now(),needs_review:false,note:"From uploaded invoice"+(fileName?" ("+fileName.slice(0,60)+")":"")+": "+(r.description||"").slice(0,120),created_by:ME||null}));
+  return sb.from("sup_movement").insert(rows); });
  const saveRule=async(product,qtys,none)=>{const rows=none?[{product,material_id:null,qty_per_unit:1}]:Object.entries(qtys).filter(([,q])=>+q>0).map(([material_id,q])=>({product,material_id,qty_per_unit:+q}));
   return run(async()=>{const r=await sb.from("sup_recipe").delete().eq("product",product); if(r.error||!rows.length) return r; return sb.from("sup_recipe").insert(rows);});};
  const ruleText=p=>{const rs=M.recBy[p]; if(!rs) return null; if(rs.some(r=>!r.material_id)) return "Nothing tracked"; return rs.map(r=>supN(+r.qty_per_unit)+" × "+nameOf(r.material_id)).join(" + ");};
@@ -3260,14 +3279,18 @@ function Supplies(){
   return <div>
    <div className="filterbar" style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",marginBottom:12}}>{yearSel}
     <select value={matId} onChange={e=>setMatId(e.target.value)} style={{width:"auto",maxWidth:320,padding:"7px 30px 7px 11px",fontSize:12.5,fontWeight:600}}><option value="">All materials</option>{matOpts.map(o=><option key={o[0]} value={o[0]}>{o[1]}</option>)}</select>
-    <span style={{flex:1}}/><button onClick={()=>openPurchase(null)} style={SUP_BTN_P}>+ Add purchase</button></div>
+    <span style={{flex:1}}/>
+    <input ref={fileRef} type="file" accept="application/pdf,image/*" style={{display:"none"}} onChange={e=>readInvoice(e.target.files&&e.target.files[0])}/>
+    <button onClick={()=>fileRef.current&&fileRef.current.click()} disabled={!!reading} style={{...SUP_BTN_P,opacity:reading?.6:1}}>{reading?"Reading invoice…":"Upload invoice"}</button>
+    <button onClick={()=>openPurchase(null)} style={SUP_BTN}>+ Add by hand</button></div>
+   {reading&&<div style={{fontSize:12.5,color:"var(--soft)",marginBottom:10}}>{reading} This takes about 10–30 seconds.</div>}
    <div style={{...SUP_PANEL,padding:0,overflow:"hidden"}}><div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:720}}>
     <thead><tr><th style={{...SUP_TH,paddingLeft:18}}>Date</th><th style={SUP_TH}>Bill</th><th style={SUP_TH}>Material</th><th style={{...SUP_TH,...SUP_NUM}}>Qty</th><th style={{...SUP_TH,...SUP_NUM}}>Unit cost</th><th style={{...SUP_TH,...SUP_NUM}}>Total</th><th style={SUP_TH}>From</th></tr></thead>
     <tbody>{rows.map(v=><tr key={v.id} className="trow" onClick={()=>openPurchase(v)} style={{cursor:"pointer"}}>
      <td style={{...SUP_TD,paddingLeft:18,whiteSpace:"nowrap"}}>{fmtDate(v.date)}</td><td style={SUP_TD}>{v.bill_no||"—"}</td>
      <td style={SUP_TD}><span style={{fontWeight:600}}>{nameOf(v.material_id)}</span>{v.needs_review&&<span style={{marginLeft:8}}><SupChip label="Check" color="#7c4dff"/></span>}{v.note&&<div style={{fontSize:11,color:"var(--muted)",marginTop:2}}>{v.note}</div>}</td>
      <td style={{...SUP_TD,...SUP_NUM}}>{supN(+v.qty)}</td><td style={{...SUP_TD,...SUP_NUM}}>{v.unit_cost!=null?(+v.unit_cost).toFixed(2):"—"}</td><td style={{...SUP_TD,...SUP_NUM,fontWeight:600}}>{supAED((+v.qty)*(+v.unit_cost||0))}</td>
-     <td style={SUP_TD}>{v.source==="zoho"?"Zoho Books":"Entered here"}</td></tr>)}
+     <td style={SUP_TD}>{v.source==="zoho"?"Zoho Books":v.source==="invoice"?"Uploaded invoice":"Entered here"}</td></tr>)}
      {!rows.length&&<tr><td colSpan={7} style={{...SUP_TD,textAlign:"center",color:"var(--muted)",padding:"30px 10px"}}>No purchases in {year}.</td></tr>}
      {rows.length>0&&<tr><td colSpan={5} style={{...SUP_TD,paddingLeft:18,fontWeight:700,borderBottom:"none"}}>{rows.length} line{rows.length>1?"s":""} in {year}</td><td style={{...SUP_TD,...SUP_NUM,fontWeight:700,borderBottom:"none"}}>{supAED(tot)}</td><td style={{...SUP_TD,borderBottom:"none"}}></td></tr>}</tbody></table></div></div>
    <div style={{fontSize:11.5,color:"var(--muted)",marginTop:-4}}>Amounts are before VAT. Lines marked Zoho Books were read from the supplier's bills there.</div>
@@ -3330,8 +3353,83 @@ function Supplies(){
     init={dlg.m?{name:dlg.m.name,category:dlg.m.category||"",unit:dlg.m.unit||"",supplier:dlg.m.supplier||"",held_at:dlg.m.held_at||"",reorder_level:dlg.m.reorder_level??"",notes:dlg.m.notes||""}:{category:"Packaging",unit:"pcs"}} onSubmit={saveMat} onDelete={dlg.m?()=>archiveMat(dlg.m):null}/></SupModal>}
   {dlg&&dlg.t==="output"&&<SupModal title="Log sent items" sub="Add orders sent to print that are not on record yet. For a whole month, enter the month's total with any date in that month." onClose={()=>setDlg(null)}>
    <SupForm busy={busy} fields={[{k:"product",label:"Product",req:true,list:Object.keys(M.prod).filter(Boolean)},{k:"qty",label:"How many",type:"number",req:true,half:true},{k:"date",label:"Date sent",type:"date",req:true,half:true},{k:"note",label:"Note"}]} init={{date:today,qty:1}} onSubmit={saveOutput}/></SupModal>}
+  {dlg&&dlg.t==="invoice"&&<SupInvoice inv={dlg.inv} fileName={dlg.file} list={list} moves={d.moves} busy={busy} onSave={saveInvoice} onClose={()=>setDlg(null)}/>}
   {dlg&&dlg.t==="rule"&&<SupRule product={dlg.p} mats={list.map(x=>x.m)} rows={M.recBy[dlg.p]||[]} busy={busy} onSave={saveRule} onClose={()=>setDlg(null)}/>}
  </div>;
+}
+// Reads a supplier invoice (PDF or photo) with the read-invoice edge function, then
+// shows every line for review. Nothing is saved until the person presses Save.
+async function supReadFile(file){
+ const toB64=buf=>{let s="",b=new Uint8Array(buf);for(let i=0;i<b.length;i+=0x8000)s+=String.fromCharCode.apply(null,b.subarray(i,i+0x8000));return btoa(s);};
+ if(file.type==="application/pdf"){
+  if(file.size>10*1024*1024) throw new Error("This PDF is over 10 MB. Please send a smaller file.");
+  return {media_type:"application/pdf",file_b64:toB64(await file.arrayBuffer())};
+ }
+ if(!/^image\//.test(file.type)) throw new Error("Please choose a PDF or a photo of the invoice.");
+ const url=URL.createObjectURL(file);
+ try{
+  const img=await new Promise((ok,no)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=()=>no(new Error("Couldn't open this photo. Try a JPG or PNG."));i.src=url;});
+  const k=Math.min(1,2200/Math.max(img.naturalWidth,img.naturalHeight));
+  const c=document.createElement("canvas");c.width=Math.round(img.naturalWidth*k);c.height=Math.round(img.naturalHeight*k);
+  const g=c.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,c.width,c.height);g.drawImage(img,0,0,c.width,c.height);
+  return {media_type:"image/jpeg",file_b64:c.toDataURL("image/jpeg",0.88).split(",")[1]};
+ } finally { URL.revokeObjectURL(url); }
+}
+function SupInvoice({inv,fileName,list,moves,busy,onSave,onClose}){
+ const [h,setH]=useState({supplier:inv.supplier||"",bill_no:inv.bill_no||"",date:inv.date||supToday()});
+ const [rows,setRows]=useState(()=>inv.lines.map(l=>({...l,
+   pick:l.material_id||(l.kind==="service"?"skip":"new"),
+   on:l.kind!=="service"&&l.qty>0&&l.unit_price_excl_vat!=null,
+   qty:l.qty??"",price:l.unit_price_excl_vat??""})));
+ const [err,setErr]=useState("");
+ const set=(i,o)=>setRows(rs=>rs.map((r,j)=>j===i?{...r,...o}:r));
+ const dup=h.bill_no?moves.filter(v=>v.kind==="purchase"&&String(v.bill_no||"").trim().toLowerCase()===h.bill_no.trim().toLowerCase()):[];
+ const used=rows.filter(r=>r.on&&r.pick!=="skip");
+ const sum=used.reduce((s,r)=>s+(+r.qty||0)*(+r.price||0),0);
+ const sub=inv.subtotal_excl_vat;
+ const lastPrice=id=>{const x=list.find(l=>l.m.id===id);return x&&x.lastP?+x.lastP.unit_cost:null;};
+ const go=async()=>{
+  if(!h.date) return setErr("The invoice date is needed.");
+  if(!used.length) return setErr("Tick at least one line to record, or close this.");
+  for(const r of used){ if(!(+r.qty>0)) return setErr("Each ticked line needs a quantity above zero."); if(!(+r.price>=0)||r.price==="") return setErr("Each ticked line needs a unit price."); }
+  setErr(""); const e=await onSave(h,used,fileName); if(e) setErr(e);
+ };
+ const inp={padding:"6px 8px",fontSize:12.5};
+ return <SupModal title="Invoice read" width={860} onClose={onClose}
+   sub={"From "+(fileName||"the uploaded file")+". Check each line, then save. Prices are per unit, before VAT"+(inv.prices_include_vat?" (VAT was taken out of the printed prices)":"")+"."}>
+  <div style={{display:"grid",gridTemplateColumns:"2fr 1fr 1fr",gap:12,marginBottom:12}}>
+   <div><label>Supplier</label><input value={h.supplier} onChange={e=>setH({...h,supplier:e.target.value})}/></div>
+   <div><label>Invoice no.</label><input value={h.bill_no} onChange={e=>setH({...h,bill_no:e.target.value})}/></div>
+   <div><label>Date</label><input type="date" value={h.date} onChange={e=>setH({...h,date:e.target.value})}/></div>
+  </div>
+  {dup.length>0&&<div style={{background:"#d9770612",border:"1px solid #d9770633",borderRadius:9,padding:"10px 13px",fontSize:12.5,marginBottom:12,lineHeight:1.5}}>
+   <b>Invoice {h.bill_no} is already recorded</b> ({dup.length} line{dup.length>1?"s":""}, {fmtDate(dup[0].date)}{dup[0].source==="zoho"?", from Zoho Books":""}). Saving again would count it twice.</div>}
+  <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:740}}>
+   <thead><tr><th style={{...SUP_TH,width:30}}></th><th style={SUP_TH}>On the invoice</th><th style={SUP_TH}>Record as</th><th style={{...SUP_TH,...SUP_NUM}}>Qty</th><th style={{...SUP_TH,...SUP_NUM}}>Unit price</th><th style={{...SUP_TH,...SUP_NUM}}>Total</th></tr></thead>
+   <tbody>{rows.map((r,i)=>{const lp=r.pick!=="new"&&r.pick!=="skip"?lastPrice(r.pick):null;const jump=lp&&+r.price>0&&Math.abs(+r.price-lp)/lp>0.3;
+    return <tr key={i} style={{opacity:r.on?1:.5}}>
+     <td style={SUP_TD}><input type="checkbox" checked={r.on} onChange={e=>set(i,{on:e.target.checked})} style={{width:16,height:16}}/></td>
+     <td style={{...SUP_TD,maxWidth:260}}><div style={{fontWeight:600}}>{r.description||"(no description)"}</div>
+      {r.confidence==="low"&&<div style={{fontSize:11,color:"#d97706",marginTop:2}}>Hard to read, please check</div>}</td>
+     <td style={{...SUP_TD,minWidth:210}}><select value={r.pick} onChange={e=>set(i,{pick:e.target.value,on:e.target.value!=="skip"})} style={inp}>
+      {list.map(x=><option key={x.m.id} value={x.m.id}>{x.m.name}</option>)}
+      <option value="new">New material: {(r.description||"").slice(0,40)}</option>
+      <option value="skip">Not a material (don't track)</option></select></td>
+     <td style={{...SUP_TD,...SUP_NUM}}><input type="number" step="any" value={r.qty} onChange={e=>set(i,{qty:e.target.value})} style={{...inp,width:80,textAlign:"right"}}/></td>
+     <td style={{...SUP_TD,...SUP_NUM}}><input type="number" step="any" value={r.price} onChange={e=>set(i,{price:e.target.value})} style={{...inp,width:90,textAlign:"right"}}/>
+      {jump&&<div style={{fontSize:10.5,color:"#d97706",marginTop:2}}>last time {lp}</div>}</td>
+     <td style={{...SUP_TD,...SUP_NUM,fontWeight:600}}>{supAED((+r.qty||0)*(+r.price||0))}</td></tr>;})}
+    {!rows.length&&<tr><td colSpan={6} style={{...SUP_TD,textAlign:"center",color:"var(--muted)",padding:24}}>No item lines were found on this invoice.</td></tr>}
+   </tbody></table></div>
+  <div style={{display:"flex",justifyContent:"flex-end",gap:18,fontSize:12.5,marginTop:10,color:"var(--soft)"}}>
+   <span>Recording <b style={{color:"var(--ink)"}}>{supAED(sum)}</b> before VAT</span>
+   {sub!=null&&<span>Invoice subtotal {supAED(sub)}{Math.abs(sub-sum)>1?<b style={{color:"#d97706"}}> · {supAED(sub-sum)} not recorded</b>:""}</span>}
+   {inv.total_incl_vat!=null&&<span>Total with VAT {supAED(inv.total_incl_vat)}</span>}
+  </div>
+  {err&&<div style={{color:"var(--danger)",fontSize:12.5,fontWeight:600,marginTop:10}}>{err}</div>}
+  <div style={{display:"flex",gap:8,marginTop:14}}><span style={{flex:1}}/><button onClick={onClose} style={SUP_BTN}>Cancel</button>
+   <button onClick={go} disabled={busy} style={{...SUP_BTN_P,opacity:busy?.6:1}}>{busy?"Saving…":"Save "+used.length+" line"+(used.length===1?"":"s")}</button></div>
+ </SupModal>;
 }
 function SupRule({product,mats,rows,busy,onSave,onClose}){
  const [q,setQ]=useState(()=>Object.fromEntries(rows.filter(r=>r.material_id).map(r=>[r.material_id,String(+r.qty_per_unit)])));
